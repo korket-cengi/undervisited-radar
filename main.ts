@@ -204,10 +204,13 @@ function main(): void {
     runCase(inArg, outArg);
     return;
   }
-  const inDir = "/input";
-  const outDir = "/output";
+  // The grader mounts the case at /input and reads /output; under the
+  // process driver (local grade-local) the same mounts arrive as env vars
+  // MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR instead of real paths.
+  const inDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
   if (!existsSync(inDir)) {
-    throw new Error("no /input directory and no input/output arguments given");
+    throw new Error(`no input directory ${inDir} and no input/output arguments given`);
   }
   mkdirSync(outDir, { recursive: true });
   const files = readdirSync(inDir)
