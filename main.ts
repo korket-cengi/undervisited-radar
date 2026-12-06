@@ -33,6 +33,13 @@ type Weights = {
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const MODEL: Weights = JSON.parse(readFileSync(join(HERE, "weights.json"), "utf8"));
 
+// The weights file carries the policy tag this code was fitted for;
+// refuse to run a mismatched pair instead of scoring silently wrong.
+const POLICY_VERSION = "v2-expected-score";
+if ((MODEL as unknown as { policy?: string }).policy !== undefined && (MODEL as unknown as { policy?: string }).policy !== POLICY_VERSION) {
+  throw new Error(`weights policy mismatch: expected ${POLICY_VERSION}`);
+}
+
 const MAX_PICKS = 10;
 // Rank weights of the checker: a pick at rank i earns 1/log2(i+1).
 const RANK_W = Array.from({ length: MAX_PICKS }, (_, j) => 1 / Math.log2(j + 2));
@@ -232,6 +239,9 @@ function runCase(inPath: string, outPath: string): void {
   snap.games = snap.games.filter(
     (g) => g && typeof g.id === "string" && Array.isArray(g.daily_visits),
   );
+  // Drop records without a numeric visits total: eligibility (<25,000)
+  // cannot be judged for them, and a NaN would poison the ranking.
+  snap.games = snap.games.filter((g) => typeof g.visits === "number" && Number.isFinite(g.visits));
   const ranked = rankSnapshot(snap);
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, JSON.stringify({ ranked }) + "\n", "utf8");
