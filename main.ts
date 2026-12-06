@@ -1,29 +1,9 @@
 // Undervisited Radar — rank the next Roblox breakout.
-//
-// Reads a snapshot of Roblox game records and writes a ranked shortlist of
-// game ids most likely to pass 100,000 visits within the 30 days after it.
-// One JSON object per case: {"ranked": ["g123", ...]} (at most 10 ids).
-//
-// I/O (per the competition rules): the grader mounts one case at
-// /input/<id>.in and reads the answer from /output/<id>.out. This program
-// scans /input for *.in files and writes the matching *.out files, so it
-// also works when several cases are mounted at once. For local testing it
-// accepts an explicit input/output pair: node main.ts <input> <output>.
-//
-// Model: logistic regression fitted by hand (see fit.py) on the kit's 13
-// public cases (ex1 + p01-p12). Features describe each game's recent level,
-// growth shape, staying power (favorites share, session length), launch
-// behaviour and the week's platform drift. Two gates protect the score:
-//   - platform gate: when the whole platform's daily visits fall from day 0
-//     to day 13 (ratio < 1.05) the week is a no-breakout week, so the
-//     answer is the empty list (any pick scores 0 there);
-//   - list-length rule: quiet weeks hold 2-4 breakouts, normal weeks 4-8,
-//     viral weeks 11-18, so the list is capped at 5 / 8 / 10 picks by the
-//     platform drift; extra picks only dilute the score.
-// The weights live in weights.json (fitted data, not code).
-//
-// Deterministic: pure functions of the input, no randomness, no clock, no
-// network, stdlib only. Two runs over the same snapshot write identical bytes.
+// Reads a snapshot of Roblox game records, writes a ranked shortlist of
+// game ids most likely to pass 100,000 visits within 30 days.
+// Model: logistic regression (weights.json) + isotonic calibration +
+// soft week-type posterior on the platform drift; list length chosen by
+// expected score over k = 0..10. Deterministic, stdlib only, no network.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -45,16 +25,19 @@ type Weights = {
   weights: number[];
   mu: number[];
   sd: number[];
-  tau: number;
-  plat_gate: number;
+  isotonic: [number, number][];
+  week_posterior: Record<string, [number, number]>;
+  type_ranges: Record<string, [number, number]>;
 };
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const MODEL: Weights = JSON.parse(readFileSync(join(HERE, "weights.json"), "utf8"));
 
-// The competition caps the shortlist at 10 ids; the length rule below
-// only ever returns fewer than this on quiet/normal weeks.
 const MAX_PICKS = 10;
+// Rank weights of the checker: a pick at rank i earns 1/log2(i+1).
+const RANK_W = Array.from({ length: MAX_PICKS }, (_, j) => 1 / Math.log2(j + 2));
+const CUM_W = [0];
+for (const w of RANK_W) CUM_W.push(CUM_W[CUM_W.length - 1] + w);
 
 function logSlope(vals: number[]): number {
   const n = vals.length;
@@ -166,21 +149,77 @@ function scoreGame(x: number[]): number {
   return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
 }
 
+// Calibrated breakout probability: the raw logistic scores are badly
+// overconfident (trained with a 15x positive weight), so map them through
+// the isotonic (PAVA) table fitted on the 13 public cases.
+function calibrate(p: number): number {
+  let q = MODEL.isotonic[0][1];
+  for (const [x, v] of MODEL.isotonic) {
+    if (p >= x) q = v;
+    else break;
+  }
+  return q;
+}
+
+// Soft week-type posterior: one Gaussian on the platform's day-13/day-0
+// visit ratio per type. No hard gates — a week near a boundary blends.
+function weekPosterior(plat: number): Record<string, number> {
+  const raw: Record<string, number> = {};
+  let tot = 0;
+  for (const [t, [m, s]] of Object.entries(MODEL.week_posterior)) {
+    const v = Math.exp(-0.5 * ((plat - m) / s) ** 2) / s;
+    raw[t] = v;
+    tot += v;
+  }
+  for (const t of Object.keys(raw)) raw[t] /= tot;
+  return raw;
+}
+
+// Mean denominator of the checker score for a list of length k when the
+// true breakout count is uniform in [lo, hi] (checker caps at 10 ranks).
+function denMean(k: number, lo: number, hi: number): number {
+  let s = 0;
+  for (let m = lo; m <= hi; m++) s += CUM_W[Math.min(Math.max(k, m), MAX_PICKS)];
+  return s / (hi - lo + 1);
+}
+
 function rankSnapshot(snap: { games: Game[] }): string[] {
   const eligible = snap.games.filter((g) => g.visits < 25000);
   if (eligible.length === 0) return [];
   const medLogLast3 = median(eligible.map((g) => Math.log1p(mean(g.daily_visits.slice(-3)))));
   const tot0 = snap.games.reduce((a, g) => a + g.daily_visits[0], 0);
   const tot13 = snap.games.reduce((a, g) => a + g.daily_visits[g.daily_visits.length - 1], 0);
-  const platRatio = tot0 > 0 ? tot13 / tot0 : 1;
-  // No-breakout weeks: the platform falls, so answer the empty list.
-  if (platRatio < MODEL.plat_gate) return [];
-  const maxLen = platRatio >= 1.7 ? MAX_PICKS : platRatio >= 1.35 ? 8 : 5;
+  const plat = tot0 > 0 ? tot13 / tot0 : 1;
+  const post = weekPosterior(plat);
+  // Rank by raw probability (isotonic is monotone, so this is the same
+  // order as ranking by calibrated q); keep the calibrated values for
+  // the expected-score math below.
   const scored = eligible
     .map((g) => ({ id: g.id, p: scoreGame(features(g, medLogLast3)) }))
-    .filter((s) => s.p >= MODEL.tau)
     .sort((a, b) => (b.p - a.p !== 0 ? b.p - a.p : a.id < b.id ? -1 : 1));
-  return scored.slice(0, maxLen).map((s) => s.id);
+  const qs = scored.map((s) => calibrate(s.p));
+  const n = Math.min(MAX_PICKS, scored.length);
+  const cumNum = [0];
+  for (let i = 0; i < n; i++) cumNum.push(cumNum[i] + RANK_W[i] * qs[i]);
+  // Expected score of each prefix length k = 0..n: a no-breakout week
+  // scores 1 for the empty list and 0 otherwise; a breakout week scores
+  // E[correct weight] / E[denominator] under the type posterior. Pick the
+  // length with the highest expected score (ties keep the shorter list).
+  let bestK = 0;
+  let bestVal = post.none ?? 0;
+  for (let k = 1; k <= n; k++) {
+    let e = 0;
+    for (const [t, pt] of Object.entries(post)) {
+      if (t === "none") continue;
+      const [lo, hi] = MODEL.type_ranges[t];
+      e += pt * (cumNum[k] / denMean(k, lo, hi));
+    }
+    if (e > bestVal + 1e-4) {
+      bestVal = e;
+      bestK = k;
+    }
+  }
+  return scored.slice(0, bestK).map((s) => s.id);
 }
 
 function runCase(inPath: string, outPath: string): void {
